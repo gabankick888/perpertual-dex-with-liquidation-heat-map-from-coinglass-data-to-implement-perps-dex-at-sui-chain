@@ -1,0 +1,204 @@
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IERC20 {
+    function transfer(address to, uint amount) external returns (bool);
+    function transferFrom(address from, address to, uint amount) external returns (bool);
+}
+
+contract SimplePerpDEX {
+
+    IERC20 public collateralToken;
+    address public owner;
+
+    uint public marketPrice;
+    uint public liquidity;
+
+    uint public constant MAX_LEVERAGE = 10;
+    uint public constant MAINTENANCE_MARGIN = 50; // 0.5%
+
+    struct Position {
+        uint collateral;
+        uint size;
+        uint entryPrice;
+        uint liquidationPrice;
+        bool isLong;
+        bool active;
+    }
+
+    struct HeatLevel {
+        uint price;
+        uint intensity;
+    }
+
+    mapping(address => Position) public positions;
+
+    HeatLevel[] public heatmap;
+
+    event PositionOpened(address trader, bool isLong, uint size);
+    event PositionClosed(address trader, uint payout);
+    event Liquidated(address trader, address liquidator);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    constructor(address token) {
+        owner = msg.sender;
+        collateralToken = IERC20(token);
+    }
+
+    // LP liquidity
+    function addLiquidity(uint amount) external {
+        collateralToken.transferFrom(
+            msg.sender, address(this), amount
+        );
+
+        liquidity += amount;
+    }
+
+    function removeLiquidity(uint amount) external {
+        require(amount <= liquidity, "Insufficient liquidity");
+
+        liquidity -= amount;
+
+        collateralToken.transfer(msg.sender, amount);
+    }
+
+    // Open Long / Short
+    function openPosition(
+        uint collateral,
+        uint leverage,
+        bool isLong
+    ) external {
+
+        require(marketPrice > 0, "No market price");
+        require(collateral > 0, "Invalid collateral");
+        require(leverage >= 2 && leverage <= MAX_LEVERAGE, "Bad leverage");
+        require(!positions[msg.sender].active, "Position exists");
+
+        collateralToken.transferFrom(
+            msg.sender, address(this), collateral
+        );
+
+        uint size = collateral * leverage;
+
+        uint moveBps = 10000 / leverage - MAINTENANCE_MARGIN;
+
+        uint liqPrice;
+
+        if (isLong) {
+            liqPrice = marketPrice * (10000 - moveBps) / 10000;
+        } else {
+            liqPrice = marketPrice * (10000 + moveBps) / 10000;
+        }
+
+        positions[msg.sender] = Position({
+            collateral: collateral,
+            size: size,
+            entryPrice: marketPrice,
+            liquidationPrice: liqPrice,
+            isLong: isLong,
+            active: true
+        });
+
+        emit PositionOpened(msg.sender, isLong, size);
+    }
+
+    // Close position
+    function closePosition() external {
+
+        Position memory p = positions[msg.sender];
+
+        require(p.active, "No position");
+
+        uint diff = marketPrice > p.entryPrice
+            ? marketPrice - p.entryPrice
+            : p.entryPrice - marketPrice;
+
+        uint pnl = p.size * diff / p.entryPrice;
+
+        bool profitable = p.isLong
+            ? marketPrice >= p.entryPrice
+            : marketPrice <= p.entryPrice;
+
+        uint payout;
+
+        if (profitable) {
+            require(liquidity >= pnl, "Insufficient LP");
+
+            liquidity -= pnl;
+            payout = p.collateral + pnl;
+
+        } else {
+
+            if (pnl > p.collateral) {
+                pnl = p.collateral;
+            }
+
+            liquidity += pnl;
+            payout = p.collateral - pnl;
+        }
+
+        delete positions[msg.sender];
+
+        collateralToken.transfer(msg.sender, payout);
+
+        emit PositionClosed(msg.sender, payout);
+    }
+
+    // Liquidation
+    function liquidate(address trader) external {
+
+        Position memory p = positions[trader];
+
+        require(p.active, "No position");
+
+        bool canLiquidate = p.isLong
+            ? marketPrice <= p.liquidationPrice
+            : marketPrice >= p.liquidationPrice;
+
+        require(canLiquidate, "Not liquidatable");
+
+        uint reward = p.collateral * 5 / 100;
+
+        liquidity += p.collateral - reward;
+
+        delete positions[trader];
+
+        collateralToken.transfer(msg.sender, reward);
+
+        emit Liquidated(trader, msg.sender);
+    }
+
+    // Update price and CoinGlass heatmap data
+    function updateMarketData(
+        uint price,
+        uint[] calldata heatPrices,
+        uint[] calldata intensities
+    ) external onlyOwner {
+
+        require(price > 0, "Invalid price");
+        require(heatPrices.length == intensities.length, "Length mismatch");
+
+        marketPrice = price;
+
+        delete heatmap;
+
+        for (uint i = 0; i < heatPrices.length; i++) {
+            heatmap.push(
+                HeatLevel(heatPrices[i], intensities[i])
+            );
+        }
+    }
+
+    function getHeatmap()
+        external
+        view
+        returns (HeatLevel[] memory)
+    {
+        return heatmap;
+    }
+}
